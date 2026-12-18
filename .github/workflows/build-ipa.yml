@@ -161,7 +161,7 @@ jobs:
             exit 1
           fi
 
-          REMOTE_DIR="${REPO_SECRET_PATH%/}/stepdi"
+          REMOTE_DIR="${REPO_SECRET_PATH%/}"
           KEY_FILE="$(mktemp)"
           trap 'rm -f "$KEY_FILE"; if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi' EXIT
 
@@ -188,5 +188,6 @@ jobs:
           scp $SSH_OPTS "$IPA_FILE" "${VPS_USER}@${VPS_HOST}:${REMOTE_DIR}/ipas/${IPA_FILE}"
           scp $SSH_OPTS "$ICON_PATH" "${VPS_USER}@${VPS_HOST}:${REMOTE_DIR}/icon.png"
           scp $SSH_OPTS "repo.json" "${VPS_USER}@${VPS_HOST}:${REMOTE_DIR}/repo.json"
+          ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "test -f '${REMOTE_DIR}/ipas/${IPA_FILE}' && test -f '${REMOTE_DIR}/icon.png' && test -f '${REMOTE_DIR}/repo.json' && if [ -d '${REMOTE_DIR}/stepdi' ]; then rm -rf '${REMOTE_DIR}/stepdi'; echo 'Removed duplicate nested ${REMOTE_DIR}/stepdi'; fi"
 
           echo "Deployed ${IPA_FILE}, icon.png, and repo.json to ${REMOTE_DIR}"
