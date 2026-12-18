@@ -236,6 +236,7 @@ struct SettingsView: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .contentMargins(.bottom, 96, for: .scrollContent)
             .background(palette.background.ignoresSafeArea())
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.large)

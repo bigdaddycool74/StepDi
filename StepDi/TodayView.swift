@@ -133,7 +133,7 @@ struct TodayView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
-                .padding(.bottom, 24)
+                .padding(.bottom, 96)
             }
             .background(palette.background.ignoresSafeArea())
             .navigationTitle("StepDi")

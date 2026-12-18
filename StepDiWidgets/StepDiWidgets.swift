@@ -54,12 +54,21 @@ struct StepDiTimelineProvider: TimelineProvider {
         do {
             async let summaryTask = HealthKitManager.shared.fetchTodaySummary()
             async let hourlyTask = HealthKitManager.shared.fetchHourlySteps(for: Date())
-            let (summary, hourly) = try await (summaryTask, hourlyTask)
+            async let history7Task = HealthKitManager.shared.fetchDailyHistory(days: 7)
+            let (summary, hourly, history7) = try await (summaryTask, hourlyTask, history7Task)
 
             // Avoid replacing an empty state with zero-data if HealthKit returned nothing and we never had a snapshot.
-            if base == nil && summary.steps == 0 && summary.distanceMeters == 0 && summary.floors == 0 {
+            if base == nil && summary.steps == 0 && summary.distanceMeters == 0 && summary.floors == 0 && history7.allSatisfy({ $0.steps == 0 }) {
                 return nil
             }
+
+            let rolling7Avg: Double = {
+                if !history7.isEmpty {
+                    let total = history7.reduce(0) { $0 + $1.steps }
+                    return Double(total) / Double(history7.count)
+                }
+                return base?.rolling7DayAverage ?? 0
+            }()
 
             let now = Date()
             return WidgetSnapshot(
@@ -69,7 +78,7 @@ struct StepDiTimelineProvider: TimelineProvider {
                 dailyGoal: base?.dailyGoal ?? AppConstants.defaultDailyGoal,
                 distanceMeters: summary.distanceMeters,
                 floors: summary.floors,
-                rolling7DayAverage: base?.rolling7DayAverage ?? 0,
+                rolling7DayAverage: rolling7Avg,
                 currentStreak: base?.currentStreak ?? 0,
                 hourly: hourly,
                 accentPresetRaw: base?.accentPresetRaw ?? AccentPreset.neonMint.rawValue,

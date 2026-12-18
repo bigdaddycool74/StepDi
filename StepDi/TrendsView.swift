@@ -41,7 +41,7 @@ struct TrendsView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
-                .padding(.bottom, 24)
+                .padding(.bottom, 96)
             }
             .background(palette.background.ignoresSafeArea())
             .navigationTitle("Trends")
@@ -49,6 +49,35 @@ struct TrendsView: View {
             .refreshable {
                 await store.refresh(theme: theme, requestAuthIfNeeded: true)
             }
+        }
+    }
+
+    private func xAxisValues(for records: [DailyRecord], range: TrendRange) -> [Date] {
+        guard !records.isEmpty else { return [] }
+        switch range {
+        case .sevenDays:
+            return records.map(\.date)
+        case .thirtyDays:
+            let step = max(1, (records.count - 1) / 4)
+            var indices = stride(from: 0, to: records.count, by: step).map { $0 }
+            if let last = indices.last, records.count - 1 - last < step / 2 {
+                indices.removeLast()
+            }
+            indices.append(records.count - 1)
+            return indices.map { records[$0].date }
+        case .ninetyDays, .oneYear:
+            // 4 evenly spaced dates pulled slightly inside the right edge to prevent "..." truncation.
+            let maxIdx = max(0, records.count - 1)
+            let safeEnd = max(0, maxIdx - (range == .ninetyDays ? 4 : 14))
+            let positions = [0, safeEnd / 3, (safeEnd * 2) / 3, safeEnd]
+            var unique: [Date] = []
+            for idx in positions {
+                let d = records[idx].date
+                if !unique.contains(d) {
+                    unique.append(d)
+                }
+            }
+            return unique
         }
     }
 
@@ -149,15 +178,20 @@ struct TrendsView: View {
                 }
             }
             .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: selectedRange == .sevenDays ? 7 : 5)) { _ in
+                let axisDates = xAxisValues(for: records, range: selectedRange)
+                AxisMarks(values: axisDates) { _ in
                     AxisValueLabel(
                         format: selectedRange == .sevenDays
                             ? .dateTime.weekday(.abbreviated)
-                            : .dateTime.month(.abbreviated).day()
+                            : .dateTime.month(.abbreviated).day(),
+                        centered: selectedRange == .sevenDays
                     )
                     .font(.caption2)
                     .foregroundStyle(palette.secondaryText)
                 }
+            }
+            .chartPlotStyle { plotArea in
+                plotArea.padding(.trailing, 14)
             }
             .chartYAxis {
                 AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
