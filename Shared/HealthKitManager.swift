@@ -51,6 +51,60 @@ final class HealthKitManager: @unchecked Sendable {
         UserDefaults.standard.bool(forKey: AppStorageKeys.hasRequestedHealthAuth)
     }
 
+    struct TodaySummary {
+        let steps: Int
+        let distanceMeters: Double
+        let floors: Int
+    }
+
+    /// Lightweight direct query for today's totals using `HKStatisticsQuery` (used by widgets as a fallback when the App Group snapshot is missing or stale).
+    func fetchTodaySummary(calendar: Calendar = .current) async throws -> TodaySummary {
+        guard isAvailable else { throw HealthKitError.unavailable }
+        guard let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount),
+              let distanceType = HKQuantityType.quantityType(forIdentifier: .distanceWalkingRunning),
+              let flightsType = HKQuantityType.quantityType(forIdentifier: .flightsClimbed) else {
+            throw HealthKitError.invalidType
+        }
+
+        let now = Date()
+        let startOfDay = calendar.startOfDay(for: now)
+
+        async let stepsTask = executeTodaySum(type: stepType, unit: .count(), start: startOfDay, end: now)
+        async let distanceTask = executeTodaySum(type: distanceType, unit: .meter(), start: startOfDay, end: now)
+        async let floorsTask = executeTodaySum(type: flightsType, unit: .count(), start: startOfDay, end: now)
+
+        let (steps, distance, floors) = try await (stepsTask, distanceTask, floorsTask)
+        return TodaySummary(
+            steps: max(0, Int(steps.rounded())),
+            distanceMeters: max(0, distance),
+            floors: max(0, Int(floors.rounded()))
+        )
+    }
+
+    private func executeTodaySum(
+        type: HKQuantityType,
+        unit: HKUnit,
+        start: Date,
+        end: Date
+    ) async throws -> Double {
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        return try await withCheckedThrowingContinuation { continuation in
+            let query = HKStatisticsQuery(
+                quantityType: type,
+                quantitySamplePredicate: predicate,
+                options: .cumulativeSum
+            ) { _, statistics, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                let value = statistics?.sumQuantity()?.doubleValue(for: unit) ?? 0
+                continuation.resume(returning: value)
+            }
+            store.execute(query)
+        }
+    }
+
     func fetchHourlySteps(for date: Date, calendar: Calendar = .current) async throws -> [HourlyStepBucket] {
         guard isAvailable else { throw HealthKitError.unavailable }
         guard let stepType = HKQuantityType.quantityType(forIdentifier: .stepCount) else {

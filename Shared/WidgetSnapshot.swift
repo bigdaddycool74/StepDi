@@ -45,6 +45,30 @@ struct WidgetSnapshot: Codable, Equatable {
     var isFromToday: Bool {
         dayKey == DayKey.string(from: Date())
     }
+
+    var isStale: Bool {
+        !isFromToday || Date().timeIntervalSince(generatedAt) > 1800
+    }
+}
+
+struct WidgetSnapshotDiagnostics {
+    let containerValid: Bool
+    let fileExists: Bool
+    let defaultsExists: Bool
+    let updatedAt: Date?
+    let steps: Int?
+
+    var summaryLine: String {
+        let containerLabel = containerValid ? "OK" : "nil"
+        let fileLabel = fileExists ? "yes" : "no"
+        let defaultsLabel = defaultsExists ? "yes" : "no"
+        return "Container: \(containerLabel) · File: \(fileLabel) · Defaults: \(defaultsLabel)"
+    }
+
+    var updatedLabel: String {
+        guard let updatedAt else { return "Never" }
+        return updatedAt.formatted(date: .omitted, time: .shortened)
+    }
 }
 
 enum WidgetSnapshotStore {
@@ -67,6 +91,21 @@ enum WidgetSnapshotStore {
         FileManager.default
             .containerURL(forSecurityApplicationGroupIdentifier: AppConstants.appGroupID)?
             .appendingPathComponent(fileName)
+    }
+
+    static func diagnostics() -> WidgetSnapshotDiagnostics {
+        let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppConstants.appGroupID)
+        let url = container?.appendingPathComponent(fileName)
+        let fileExists = url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        let defaultsExists = UserDefaults(suiteName: AppConstants.appGroupID)?.data(forKey: defaultsKey) != nil
+        let loaded = load()
+        return WidgetSnapshotDiagnostics(
+            containerValid: container != nil,
+            fileExists: fileExists,
+            defaultsExists: defaultsExists,
+            updatedAt: loaded?.generatedAt,
+            steps: loaded?.steps
+        )
     }
 
     static func save(_ snapshot: WidgetSnapshot) {

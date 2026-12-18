@@ -136,6 +136,8 @@ struct SettingsView: View {
 
                 // Apple Health Status
                 Section {
+                    let diag = WidgetSnapshotStore.diagnostics()
+
                     HStack {
                         Label("Status", systemImage: "heart.fill")
                             .foregroundStyle(palette.primaryText)
@@ -143,6 +145,21 @@ struct SettingsView: View {
                         Text(healthStatusText)
                             .font(.subheadline)
                             .foregroundStyle(healthStatusColor(palette: palette))
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text("Widget Snapshot")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(palette.primaryText)
+                            Spacer()
+                            Text(diag.updatedLabel)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(palette.secondaryText)
+                        }
+                        Text(diag.summaryLine)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(palette.secondaryText)
                     }
 
                     Button {

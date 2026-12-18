@@ -139,6 +139,7 @@ final class StepStore: ObservableObject {
         syncState = .syncing
         do {
             try await HealthKitManager.shared.requestAuthorization()
+            WidgetCenter.shared.reloadAllTimelines()
             await refresh(theme: theme, requestAuthIfNeeded: false)
         } catch {
             syncState = .failed(error.localizedDescription)

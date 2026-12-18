@@ -13,14 +13,73 @@ struct StepDiTimelineProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (StepDiWidgetEntry) -> Void) {
-        completion(StepDiWidgetEntry(date: Date(), snapshot: WidgetSnapshotStore.load()))
+        let cached = WidgetSnapshotStore.load()
+        if let cached, !cached.isStale {
+            completion(StepDiWidgetEntry(date: Date(), snapshot: cached))
+            return
+        }
+
+        if context.isPreview {
+            completion(StepDiWidgetEntry(date: Date(), snapshot: cached))
+            return
+        }
+
+        Task {
+            let resolved = await loadFromHealthKitFallback(base: cached)
+            completion(StepDiWidgetEntry(date: Date(), snapshot: resolved))
+        }
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<StepDiWidgetEntry>) -> Void) {
         let now = Date()
-        let entry = StepDiWidgetEntry(date: now, snapshot: WidgetSnapshotStore.load())
         let nextRefresh = Calendar.current.date(byAdding: .minute, value: 30, to: now) ?? now.addingTimeInterval(1800)
-        completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
+        let cached = WidgetSnapshotStore.load()
+
+        if let cached, !cached.isStale {
+            let entry = StepDiWidgetEntry(date: now, snapshot: cached)
+            completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
+            return
+        }
+
+        Task {
+            let resolved = await loadFromHealthKitFallback(base: cached)
+            let entry = StepDiWidgetEntry(date: now, snapshot: resolved)
+            completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
+        }
+    }
+
+    private func loadFromHealthKitFallback(base: WidgetSnapshot?) async -> WidgetSnapshot? {
+        guard HealthKitManager.shared.isAvailable else { return base }
+
+        do {
+            async let summaryTask = HealthKitManager.shared.fetchTodaySummary()
+            async let hourlyTask = HealthKitManager.shared.fetchHourlySteps(for: Date())
+            let (summary, hourly) = try await (summaryTask, hourlyTask)
+
+            // Avoid replacing an empty state with zero-data if HealthKit returned nothing and we never had a snapshot.
+            if base == nil && summary.steps == 0 && summary.distanceMeters == 0 && summary.floors == 0 {
+                return nil
+            }
+
+            let now = Date()
+            return WidgetSnapshot(
+                generatedAt: now,
+                dayKey: DayKey.string(from: now),
+                steps: summary.steps,
+                dailyGoal: base?.dailyGoal ?? AppConstants.defaultDailyGoal,
+                distanceMeters: summary.distanceMeters,
+                floors: summary.floors,
+                rolling7DayAverage: base?.rolling7DayAverage ?? 0,
+                currentStreak: base?.currentStreak ?? 0,
+                hourly: hourly,
+                accentPresetRaw: base?.accentPresetRaw ?? AccentPreset.neonMint.rawValue,
+                appearanceModeRaw: base?.appearanceModeRaw ?? AppearanceMode.system.rawValue,
+                darkSurfaceRaw: base?.darkSurfaceRaw ?? DarkSurfaceStyle.oled.rawValue,
+                distanceUnitRaw: base?.distanceUnitRaw ?? DistanceUnit.km.rawValue
+            )
+        } catch {
+            return base
+        }
     }
 }
 
@@ -85,21 +144,24 @@ struct StepDiWidgetEntryView: View {
     }
 
     private func emptyStateView(accent: Color, primary: Color, secondary: Color) -> some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 6) {
             Image(systemName: "figure.walk.circle")
-                .font(.system(size: 32, weight: .semibold))
+                .font(.system(size: 30, weight: .semibold))
                 .foregroundStyle(accent)
 
-            Text("Open StepDi to sync")
+            Text("Open StepDi")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(primary)
                 .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
 
-            Text("Steps appear here after syncing Apple Health.")
+            Text("Tap to sync steps")
                 .font(.caption2)
                 .foregroundStyle(secondary)
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
+                .minimumScaleFactor(0.8)
         }
         .padding(8)
     }
