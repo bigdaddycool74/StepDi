@@ -1,0 +1,192 @@
+name: Build & Deploy StepDi IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-and-deploy:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen & generate project
+        env:
+          BUILD_NUM: ${{ github.run_number }}
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+          python3 - <<'PY'
+          import os, re
+          build_num = os.environ["BUILD_NUM"]
+          marketing = f"0.0.{build_num}"
+          with open("project.yml", "r", encoding="utf-8") as f:
+              content = f.read()
+          content = re.sub(r'MARKETING_VERSION:\s*"[^"]*"', f'MARKETING_VERSION: "{marketing}"', content)
+          content = re.sub(r'CURRENT_PROJECT_VERSION:\s*"[^"]*"', f'CURRENT_PROJECT_VERSION: "{build_num}"', content)
+          with open("project.yml", "w", encoding="utf-8") as f:
+              f.write(content)
+          print(f"Updated project.yml -> MARKETING_VERSION={marketing}, CURRENT_PROJECT_VERSION={build_num}")
+          PY
+
+          xcodegen generate
+
+      - name: Build unsigned Release IPA
+        run: |
+          rm -rf build Payload
+          mkdir -p build
+
+          xcodebuild \
+            -project StepDi.xcodeproj \
+            -scheme StepDi \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY="" \
+            clean build
+
+      - name: Verify app bundle & package IPA
+        env:
+          BUILD_NUM: ${{ github.run_number }}
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/StepDi.app"
+          WIDGET_PATH="${APP_PATH}/PlugIns/StepDiWidgets.appex"
+
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::StepDi.app not found at $APP_PATH"
+            exit 1
+          fi
+          if [ ! -d "$WIDGET_PATH" ]; then
+            echo "::error::StepDiWidgets.appex not found at $WIDGET_PATH"
+            exit 1
+          fi
+
+          echo "Verified StepDi.app and PlugIns/StepDiWidgets.appex"
+
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/StepDi.app
+
+          IPA_FILE="StepDi-b${BUILD_NUM}.ipa"
+          zip -qry "$IPA_FILE" Payload
+          IPA_SIZE=$(stat -f%z "$IPA_FILE")
+
+          echo "IPA_FILE=$IPA_FILE" >> "$GITHUB_ENV"
+          echo "IPA_SIZE=$IPA_SIZE" >> "$GITHUB_ENV"
+          echo "Packaged $IPA_FILE ($IPA_SIZE bytes)"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StepDi-b${{ github.run_number }}
+          path: ${{ env.IPA_FILE }}
+
+      - name: Generate FlareStore repo.json
+        env:
+          BUILD_NUM: ${{ github.run_number }}
+          IPA_FILE: ${{ env.IPA_FILE }}
+          IPA_SIZE: ${{ env.IPA_SIZE }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+
+          build_num = os.environ["BUILD_NUM"]
+          version = f"0.0.{build_num}"
+          ipa_file = os.environ["IPA_FILE"]
+          ipa_size = int(os.environ["IPA_SIZE"])
+          base_url = "https://repo.bigdaddycool74.duckdns.org/8e09edb50bf32fa0eda17c22/stepdi"
+
+          repo = {
+              "name": "StepDi Repo",
+              "identifier": "com.bigdaddycool74.stepdi.repo",
+              "apps": [
+                  {
+                      "name": "StepDi",
+                      "bundleIdentifier": "com.bigdaddycool74.StepDi",
+                      "developerName": "bigdaddycool74",
+                      "subtitle": "Steps, distance, and floors from Apple Health.",
+                      "localizedDescription": "Clean, private iPhone step tracker with HealthKit sync, hourly cadence, trends, CSV/JSON import & export, and home screen widgets.",
+                      "version": version,
+                      "buildVersion": build_num,
+                      "versionDate": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                      "size": ipa_size,
+                      "downloadURL": f"{base_url}/ipas/{ipa_file}",
+                      "iconURL": f"{base_url}/icon.png",
+                      "tintColor": "#00E5A0",
+                      "versions": [
+                          {
+                              "version": version,
+                              "buildVersion": build_num,
+                              "date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                              "downloadURL": f"{base_url}/ipas/{ipa_file}",
+                              "size": ipa_size
+                          }
+                      ]
+                  }
+              ]
+          }
+
+          with open("repo.json", "w", encoding="utf-8") as f:
+              json.dump(repo, f, indent=2)
+              f.write("\n")
+
+          print("Generated repo.json:")
+          print(json.dumps(repo, indent=2))
+          PY
+
+      - name: Deploy IPA, icon, and repo.json to VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_SSH_PASSPHRASE: ${{ secrets.VPS_SSH_PASSPHRASE }}
+          REPO_SECRET_PATH: ${{ secrets.REPO_SECRET_PATH }}
+          IPA_FILE: ${{ env.IPA_FILE }}
+        run: |
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ] || [ -z "$VPS_SSH_KEY" ] || [ -z "$REPO_SECRET_PATH" ]; then
+            echo "Required VPS deploy secrets are missing; skipping SSH deploy."
+            exit 0
+          fi
+
+          ICON_PATH="StepDi/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+          if [ ! -f "$ICON_PATH" ]; then
+            echo "::error::App icon not found at $ICON_PATH"
+            exit 1
+          fi
+
+          REMOTE_DIR="${REPO_SECRET_PATH%/}/stepdi"
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"; if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi' EXIT
+
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          eval "$(ssh-agent -s)"
+          if [ -n "$VPS_SSH_PASSPHRASE" ]; then
+            ASKPASS_SCRIPT="$(mktemp)"
+            cat <<'EOF' > "$ASKPASS_SCRIPT"
+          #!/bin/sh
+          printf '%s\n' "$VPS_SSH_PASSPHRASE"
+          EOF
+            chmod 700 "$ASKPASS_SCRIPT"
+            SSH_ASKPASS="$ASKPASS_SCRIPT" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 ssh-add "$KEY_FILE" </dev/null
+            rm -f "$ASKPASS_SCRIPT"
+          else
+            ssh-add "$KEY_FILE"
+          fi
+
+          SSH_OPTS="-o StrictHostKeyChecking=accept-new -o BatchMode=yes"
+
+          ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "mkdir -p '${REMOTE_DIR}/ipas'"
+          scp $SSH_OPTS "$IPA_FILE" "${VPS_USER}@${VPS_HOST}:${REMOTE_DIR}/ipas/${IPA_FILE}"
+          scp $SSH_OPTS "$ICON_PATH" "${VPS_USER}@${VPS_HOST}:${REMOTE_DIR}/icon.png"
+          scp $SSH_OPTS "repo.json" "${VPS_USER}@${VPS_HOST}:${REMOTE_DIR}/repo.json"
+
+          echo "Deployed ${IPA_FILE}, icon.png, and repo.json to ${REMOTE_DIR}"

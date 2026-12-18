@@ -1,0 +1,19 @@
+# Xcode / build outputs
+build/
+Payload/
+dist/
+*.ipa
+*.xcarchive
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# macOS / Windows
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local scratch
+previews/

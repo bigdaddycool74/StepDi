@@ -1,0 +1,291 @@
+import Charts
+import SwiftUI
+import WidgetKit
+
+struct StepDiWidgetEntry: TimelineEntry {
+    let date: Date
+    let snapshot: WidgetSnapshot?
+}
+
+struct StepDiTimelineProvider: TimelineProvider {
+    func placeholder(in context: Context) -> StepDiWidgetEntry {
+        StepDiWidgetEntry(date: Date(), snapshot: WidgetSnapshotStore.load())
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (StepDiWidgetEntry) -> Void) {
+        completion(StepDiWidgetEntry(date: Date(), snapshot: WidgetSnapshotStore.load()))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<StepDiWidgetEntry>) -> Void) {
+        let now = Date()
+        let entry = StepDiWidgetEntry(date: now, snapshot: WidgetSnapshotStore.load())
+        let nextRefresh = Calendar.current.date(byAdding: .minute, value: 30, to: now) ?? now.addingTimeInterval(1800)
+        completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
+    }
+}
+
+struct StepDiWidgetEntryView: View {
+    @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var systemScheme
+    let entry: StepDiWidgetEntry
+
+    var body: some View {
+        let snapshot = entry.snapshot
+        let appearance = snapshot?.appearanceMode ?? .system
+        let effectiveDark: Bool = {
+            switch appearance {
+            case .system: return systemScheme == .dark
+            case .day: return false
+            case .night: return true
+            }
+        }()
+        let surface = snapshot?.darkSurface ?? .oled
+        let accentPreset = snapshot?.accentPreset ?? .neonMint
+
+        let bgColor: Color = effectiveDark
+            ? Color(hex: surface == .oled ? 0x000000 : 0x14161A)
+            : Color(hex: 0xF5F7FA)
+        let cardColor: Color = effectiveDark
+            ? Color(hex: surface == .oled ? 0x121316 : 0x1E2128)
+            : Color(hex: 0xFFFFFF)
+        let primaryText: Color = effectiveDark ? .white : Color(hex: 0x101318)
+        let secondaryText: Color = effectiveDark ? Color.white.opacity(0.62) : Color(hex: 0x5B6472)
+        let trackColor: Color = effectiveDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08)
+
+        Group {
+            if let snapshot {
+                switch family {
+                case .systemMedium:
+                    mediumView(
+                        snapshot: snapshot,
+                        accent: accentPreset,
+                        card: cardColor,
+                        primary: primaryText,
+                        secondary: secondaryText,
+                        track: trackColor
+                    )
+                default:
+                    smallView(
+                        snapshot: snapshot,
+                        accent: accentPreset,
+                        primary: primaryText,
+                        secondary: secondaryText,
+                        track: trackColor
+                    )
+                }
+            } else {
+                emptyStateView(
+                    accent: accentPreset.color,
+                    primary: primaryText,
+                    secondary: secondaryText
+                )
+            }
+        }
+        .containerBackground(bgColor, for: .widget)
+    }
+
+    private func emptyStateView(accent: Color, primary: Color, secondary: Color) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: "figure.walk.circle")
+                .font(.system(size: 32, weight: .semibold))
+                .foregroundStyle(accent)
+
+            Text("Open StepDi to sync")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(primary)
+                .multilineTextAlignment(.center)
+
+            Text("Steps appear here after syncing Apple Health.")
+                .font(.caption2)
+                .foregroundStyle(secondary)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+        }
+        .padding(8)
+    }
+
+    private func smallView(
+        snapshot: WidgetSnapshot,
+        accent: AccentPreset,
+        primary: Color,
+        secondary: Color,
+        track: Color
+    ) -> some View {
+        let ratio = snapshot.progress
+
+        return VStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .stroke(track, lineWidth: 10)
+                Circle()
+                    .trim(from: 0, to: ratio)
+                    .stroke(
+                        accent.gradient,
+                        style: StrokeStyle(lineWidth: 10, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
+
+                VStack(spacing: 1) {
+                    Text(FormattingHelpers.steps(snapshot.steps))
+                        .font(.system(size: 20, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(primary)
+                        .minimumScaleFactor(0.6)
+                        .lineLimit(1)
+                    Text(FormattingHelpers.percent(snapshot.rawProgress))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(accent.color)
+                }
+                .padding(.horizontal, 12)
+            }
+            .frame(maxWidth: 96, maxHeight: 96)
+
+            HStack(spacing: 6) {
+                Text(FormattingHelpers.distance(meters: snapshot.distanceMeters, unit: snapshot.distanceUnit))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(secondary)
+                Text("·")
+                    .font(.caption2)
+                    .foregroundStyle(secondary)
+                Text("\(snapshot.floors) fl")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(secondary)
+            }
+            .lineLimit(1)
+        }
+        .padding(2)
+    }
+
+    private func mediumView(
+        snapshot: WidgetSnapshot,
+        accent: AccentPreset,
+        card: Color,
+        primary: Color,
+        secondary: Color,
+        track: Color
+    ) -> some View {
+        let ratio = snapshot.progress
+
+        return HStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .stroke(track, lineWidth: 12)
+                Circle()
+                    .trim(from: 0, to: ratio)
+                    .stroke(
+                        accent.gradient,
+                        style: StrokeStyle(lineWidth: 12, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
+
+                VStack(spacing: 2) {
+                    Text(FormattingHelpers.steps(snapshot.steps))
+                        .font(.system(size: 22, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(primary)
+                        .minimumScaleFactor(0.6)
+                        .lineLimit(1)
+                    Text("of \(FormattingHelpers.compactSteps(snapshot.dailyGoal))")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(secondary)
+                }
+                .padding(.horizontal, 14)
+            }
+            .frame(width: 112, height: 112)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("StepDi")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(accent.color)
+                    Spacer()
+                    if snapshot.currentStreak > 0 {
+                        Text("\(snapshot.currentStreak)d streak")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(secondary)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(FormattingHelpers.distance(meters: snapshot.distanceMeters, unit: snapshot.distanceUnit))
+                            .font(.caption.weight(.bold))
+                            .monospacedDigit()
+                            .foregroundStyle(primary)
+                        Text("Distance")
+                            .font(.caption2)
+                            .foregroundStyle(secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("\(snapshot.floors)")
+                            .font(.caption.weight(.bold))
+                            .monospacedDigit()
+                            .foregroundStyle(primary)
+                        Text("Floors")
+                            .font(.caption2)
+                            .foregroundStyle(secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(FormattingHelpers.compactSteps(Int(snapshot.rolling7DayAverage.rounded())))
+                            .font(.caption.weight(.bold))
+                            .monospacedDigit()
+                            .foregroundStyle(primary)
+                        Text("7D Avg")
+                            .font(.caption2)
+                            .foregroundStyle(secondary)
+                    }
+                }
+
+                Chart(snapshot.hourly) { bucket in
+                    BarMark(
+                        x: .value("H", bucket.hour),
+                        y: .value("S", bucket.steps)
+                    )
+                    .foregroundStyle(accent.color.opacity(0.85))
+                    .cornerRadius(2)
+                }
+                .chartXAxis(.hidden)
+                .chartYAxis(.hidden)
+                .frame(height: 36)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(card, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+struct StepDiStatusWidget: Widget {
+    let kind: String = "StepDiStatusWidget"
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: kind, provider: StepDiTimelineProvider()) { entry in
+            StepDiWidgetEntryView(entry: entry)
+        }
+        .configurationDisplayName("StepDi Steps")
+        .description("Track your daily steps, distance, floors, and hourly cadence.")
+        .supportedFamilies([.systemSmall, .systemMedium])
+    }
+}
+
+@main
+struct StepDiWidgetsBundle: WidgetBundle {
+    var body: some Widget {
+        StepDiStatusWidget()
+    }
+}
+
+#if DEBUG
+#Preview(as: .systemSmall) {
+    StepDiStatusWidget()
+} timeline: {
+    StepDiWidgetEntry(date: .now, snapshot: nil)
+}
+
+#Preview(as: .systemMedium) {
+    StepDiStatusWidget()
+} timeline: {
+    StepDiWidgetEntry(date: .now, snapshot: nil)
+}
+#endif
