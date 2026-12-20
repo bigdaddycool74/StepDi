@@ -1,10 +1,18 @@
 import Charts
+import HealthKit
 import SwiftUI
 import WidgetKit
 
 struct StepDiWidgetEntry: TimelineEntry {
     let date: Date
     let snapshot: WidgetSnapshot?
+    let diagnostic: String?
+
+    init(date: Date, snapshot: WidgetSnapshot?, diagnostic: String? = nil) {
+        self.date = date
+        self.snapshot = snapshot
+        self.diagnostic = diagnostic
+    }
 }
 
 private enum WidgetFallbackCache {
@@ -33,22 +41,26 @@ struct StepDiTimelineProvider: TimelineProvider {
         let cached = WidgetSnapshotStore.load()
         if let cached, !needsHealthKitFallback(cached) {
             WidgetFallbackCache.save(cached)
-            completion(StepDiWidgetEntry(date: Date(), snapshot: cached))
+            completion(StepDiWidgetEntry(date: Date(), snapshot: cached, diagnostic: nil))
             return
         }
 
         if context.isPreview {
-            completion(StepDiWidgetEntry(date: Date(), snapshot: cached ?? WidgetFallbackCache.load()))
+            let fallback = cached ?? WidgetFallbackCache.load()
+            let diag = fallback == nil ? "\(defaultsDiagnostic()) · hk:preview" : nil
+            completion(StepDiWidgetEntry(date: Date(), snapshot: fallback, diagnostic: diag))
             return
         }
 
         let base = cached ?? WidgetFallbackCache.load()
+        let udStatus = defaultsDiagnostic()
         Task {
-            let resolved = await loadFromHealthKitFallback(base: base)
+            let (resolved, hkStatus) = await loadFromHealthKitFallback(base: base)
             if let resolved {
                 WidgetFallbackCache.save(resolved)
             }
-            completion(StepDiWidgetEntry(date: Date(), snapshot: resolved))
+            let diag = resolved == nil ? "\(udStatus) · hk:\(hkStatus)" : nil
+            completion(StepDiWidgetEntry(date: Date(), snapshot: resolved, diagnostic: diag))
         }
     }
 
@@ -59,28 +71,56 @@ struct StepDiTimelineProvider: TimelineProvider {
 
         if let cached, !needsHealthKitFallback(cached) {
             WidgetFallbackCache.save(cached)
-            let entry = StepDiWidgetEntry(date: now, snapshot: cached)
+            let entry = StepDiWidgetEntry(date: now, snapshot: cached, diagnostic: nil)
             completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
             return
         }
 
         let base = cached ?? WidgetFallbackCache.load()
+        let udStatus = defaultsDiagnostic()
         Task {
-            let resolved = await loadFromHealthKitFallback(base: base)
+            let (resolved, hkStatus) = await loadFromHealthKitFallback(base: base)
             if let resolved {
                 WidgetFallbackCache.save(resolved)
             }
-            let entry = StepDiWidgetEntry(date: now, snapshot: resolved)
+            let diag = resolved == nil ? "\(udStatus) · hk:\(hkStatus)" : nil
+            let entry = StepDiWidgetEntry(date: now, snapshot: resolved, diagnostic: diag)
             completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
         }
+    }
+
+    private func defaultsDiagnostic() -> String {
+        guard let defaults = UserDefaults(suiteName: AppConstants.appGroupID) else {
+            return "ud:nil"
+        }
+        let key = "widgetSnapshotJSON"
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        if let str = defaults.string(forKey: key) {
+            guard let data = str.data(using: .utf8),
+                  (try? decoder.decode(WidgetSnapshot.self, from: data)) != nil else {
+                return "ud:unreadable"
+            }
+            return "ud:decoded"
+        }
+        if let data = defaults.data(forKey: key) {
+            guard (try? decoder.decode(WidgetSnapshot.self, from: data)) != nil else {
+                return "ud:unreadable"
+            }
+            return "ud:decoded"
+        }
+        return "ud:nil"
     }
 
     private func needsHealthKitFallback(_ snapshot: WidgetSnapshot) -> Bool {
         snapshot.isStale || (snapshot.steps > 0 && snapshot.rolling7DayAverage <= 0)
     }
 
-    private func loadFromHealthKitFallback(base: WidgetSnapshot?) async -> WidgetSnapshot? {
-        guard HealthKitManager.shared.isAvailable else { return base ?? WidgetFallbackCache.load() }
+    private func loadFromHealthKitFallback(base: WidgetSnapshot?) async -> (WidgetSnapshot?, String) {
+        guard HealthKitManager.shared.isAvailable else {
+            return (base ?? WidgetFallbackCache.load(), "err:unavail")
+        }
 
         do {
             async let summaryTask = HealthKitManager.shared.fetchTodaySummary()
@@ -91,7 +131,7 @@ struct StepDiTimelineProvider: TimelineProvider {
             // Avoid replacing an empty state with zero-data if HealthKit returned nothing and we never had a snapshot.
             let hasHealthData = summary.steps > 0 || summary.distanceMeters > 0 || summary.floors > 0 || history7.contains(where: { $0.steps > 0 })
             if !hasHealthData {
-                return base ?? WidgetFallbackCache.load()
+                return (base ?? WidgetFallbackCache.load(), "empty")
             }
 
             let rolling7Avg: Double = {
@@ -103,7 +143,7 @@ struct StepDiTimelineProvider: TimelineProvider {
             }()
 
             let now = Date()
-            return WidgetSnapshot(
+            let snapshot = WidgetSnapshot(
                 generatedAt: now,
                 dayKey: DayKey.string(from: now),
                 steps: summary.steps,
@@ -118,9 +158,33 @@ struct StepDiTimelineProvider: TimelineProvider {
                 darkSurfaceRaw: base?.darkSurfaceRaw ?? DarkSurfaceStyle.oled.rawValue,
                 distanceUnitRaw: base?.distanceUnitRaw ?? DistanceUnit.km.rawValue
             )
+            return (snapshot, "ok:\(summary.steps)")
         } catch {
-            return base ?? WidgetFallbackCache.load()
+            return (base ?? WidgetFallbackCache.load(), shortHealthKitStatus(for: error))
         }
+    }
+
+    private func shortHealthKitStatus(for error: Error) -> String {
+        if let hkError = error as? HKError {
+            switch hkError.code {
+            case .errorDatabaseInaccessible:
+                return "locked"
+            case .errorAuthorizationDenied:
+                return "err:denied"
+            case .errorAuthorizationNotDetermined:
+                return "err:noAuth"
+            case .errorHealthDataUnavailable:
+                return "err:unavail"
+            default:
+                return "err:\(hkError.errorCode)"
+            }
+        }
+        let nsError = error as NSError
+        let desc = nsError.localizedDescription.lowercased()
+        if desc.contains("protected") || desc.contains("locked") {
+            return "locked"
+        }
+        return "err:\(nsError.code)"
     }
 }
 
@@ -177,15 +241,16 @@ struct StepDiWidgetEntryView: View {
                 emptyStateView(
                     accent: accentPreset.color,
                     primary: primaryText,
-                    secondary: secondaryText
+                    secondary: secondaryText,
+                    diagnostic: entry.diagnostic
                 )
             }
         }
         .containerBackground(bgColor, for: .widget)
     }
 
-    private func emptyStateView(accent: Color, primary: Color, secondary: Color) -> some View {
-        VStack(spacing: 6) {
+    private func emptyStateView(accent: Color, primary: Color, secondary: Color, diagnostic: String?) -> some View {
+        VStack(spacing: 5) {
             Image(systemName: "figure.walk.circle")
                 .font(.system(size: 30, weight: .semibold))
                 .foregroundStyle(accent)
@@ -203,6 +268,16 @@ struct StepDiWidgetEntryView: View {
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
                 .minimumScaleFactor(0.8)
+
+            if let diagnostic, !diagnostic.isEmpty {
+                Text(diagnostic)
+                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(secondary.opacity(0.85))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.75)
+                    .padding(.top, 2)
+            }
         }
         .padding(8)
     }
