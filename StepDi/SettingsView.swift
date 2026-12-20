@@ -153,13 +153,26 @@ struct SettingsView: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(palette.primaryText)
                             Spacer()
-                            Text(diag.updatedLabel)
+                            Text("Age: \(diag.snapshotAgeLabel)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(palette.secondaryText)
                         }
                         Text(diag.summaryLine)
                             .font(.caption2.monospaced())
                             .foregroundStyle(palette.secondaryText)
+                        Text(diag.sourceLine)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(palette.secondaryText)
+                        if let lastError = diag.lastDecodeError, !lastError.isEmpty {
+                            Text("Last Error: \(lastError)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.orange)
+                                .lineLimit(2)
+                        } else {
+                            Text(diag.lastErrorLine)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(palette.secondaryText)
+                        }
                     }
 
                     Button {

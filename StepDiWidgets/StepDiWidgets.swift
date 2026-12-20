@@ -7,25 +7,47 @@ struct StepDiWidgetEntry: TimelineEntry {
     let snapshot: WidgetSnapshot?
 }
 
+private enum WidgetFallbackCache {
+    private static let lock = NSLock()
+    private static var lastSnapshot: WidgetSnapshot?
+
+    static func load() -> WidgetSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastSnapshot
+    }
+
+    static func save(_ snapshot: WidgetSnapshot) {
+        lock.lock()
+        defer { lock.unlock() }
+        lastSnapshot = snapshot
+    }
+}
+
 struct StepDiTimelineProvider: TimelineProvider {
     func placeholder(in context: Context) -> StepDiWidgetEntry {
-        StepDiWidgetEntry(date: Date(), snapshot: WidgetSnapshotStore.load())
+        StepDiWidgetEntry(date: Date(), snapshot: WidgetSnapshotStore.load() ?? WidgetFallbackCache.load())
     }
 
     func getSnapshot(in context: Context, completion: @escaping (StepDiWidgetEntry) -> Void) {
         let cached = WidgetSnapshotStore.load()
-        if let cached, !cached.isStale {
+        if let cached, !needsHealthKitFallback(cached) {
+            WidgetFallbackCache.save(cached)
             completion(StepDiWidgetEntry(date: Date(), snapshot: cached))
             return
         }
 
         if context.isPreview {
-            completion(StepDiWidgetEntry(date: Date(), snapshot: cached))
+            completion(StepDiWidgetEntry(date: Date(), snapshot: cached ?? WidgetFallbackCache.load()))
             return
         }
 
+        let base = cached ?? WidgetFallbackCache.load()
         Task {
-            let resolved = await loadFromHealthKitFallback(base: cached)
+            let resolved = await loadFromHealthKitFallback(base: base)
+            if let resolved {
+                WidgetFallbackCache.save(resolved)
+            }
             completion(StepDiWidgetEntry(date: Date(), snapshot: resolved))
         }
     }
@@ -35,21 +57,30 @@ struct StepDiTimelineProvider: TimelineProvider {
         let nextRefresh = Calendar.current.date(byAdding: .minute, value: 30, to: now) ?? now.addingTimeInterval(1800)
         let cached = WidgetSnapshotStore.load()
 
-        if let cached, !cached.isStale {
+        if let cached, !needsHealthKitFallback(cached) {
+            WidgetFallbackCache.save(cached)
             let entry = StepDiWidgetEntry(date: now, snapshot: cached)
             completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
             return
         }
 
+        let base = cached ?? WidgetFallbackCache.load()
         Task {
-            let resolved = await loadFromHealthKitFallback(base: cached)
+            let resolved = await loadFromHealthKitFallback(base: base)
+            if let resolved {
+                WidgetFallbackCache.save(resolved)
+            }
             let entry = StepDiWidgetEntry(date: now, snapshot: resolved)
             completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
         }
     }
 
+    private func needsHealthKitFallback(_ snapshot: WidgetSnapshot) -> Bool {
+        snapshot.isStale || (snapshot.steps > 0 && snapshot.rolling7DayAverage <= 0)
+    }
+
     private func loadFromHealthKitFallback(base: WidgetSnapshot?) async -> WidgetSnapshot? {
-        guard HealthKitManager.shared.isAvailable else { return base }
+        guard HealthKitManager.shared.isAvailable else { return base ?? WidgetFallbackCache.load() }
 
         do {
             async let summaryTask = HealthKitManager.shared.fetchTodaySummary()
@@ -58,8 +89,9 @@ struct StepDiTimelineProvider: TimelineProvider {
             let (summary, hourly, history7) = try await (summaryTask, hourlyTask, history7Task)
 
             // Avoid replacing an empty state with zero-data if HealthKit returned nothing and we never had a snapshot.
-            if base == nil && summary.steps == 0 && summary.distanceMeters == 0 && summary.floors == 0 && history7.allSatisfy({ $0.steps == 0 }) {
-                return nil
+            let hasHealthData = summary.steps > 0 || summary.distanceMeters > 0 || summary.floors > 0 || history7.contains(where: { $0.steps > 0 })
+            if !hasHealthData {
+                return base ?? WidgetFallbackCache.load()
             }
 
             let rolling7Avg: Double = {
@@ -87,7 +119,7 @@ struct StepDiTimelineProvider: TimelineProvider {
                 distanceUnitRaw: base?.distanceUnitRaw ?? DistanceUnit.km.rawValue
             )
         } catch {
-            return base
+            return base ?? WidgetFallbackCache.load()
         }
     }
 }
@@ -222,7 +254,9 @@ struct StepDiWidgetEntryView: View {
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(secondary)
             }
-            .lineLimit(1)
+            .multilineTextAlignment(.center)
+            .lineLimit(2)
+            .minimumScaleFactor(0.8)
         }
         .padding(2)
     }
@@ -283,27 +317,39 @@ struct StepDiWidgetEntryView: View {
                             .font(.caption.weight(.bold))
                             .monospacedDigit()
                             .foregroundStyle(primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                         Text("Distance")
                             .font(.caption2)
                             .foregroundStyle(secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     VStack(alignment: .leading, spacing: 1) {
                         Text("\(snapshot.floors)")
                             .font(.caption.weight(.bold))
                             .monospacedDigit()
                             .foregroundStyle(primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                         Text("Floors")
                             .font(.caption2)
                             .foregroundStyle(secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     VStack(alignment: .leading, spacing: 1) {
                         Text(FormattingHelpers.compactSteps(Int(snapshot.rolling7DayAverage.rounded())))
                             .font(.caption.weight(.bold))
                             .monospacedDigit()
                             .foregroundStyle(primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                         Text("7D Avg")
                             .font(.caption2)
                             .foregroundStyle(secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                 }
 

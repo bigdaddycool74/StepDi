@@ -28,6 +28,10 @@ struct StepDiApp: App {
                         Task {
                             await store.refresh(theme: theme, requestAuthIfNeeded: false)
                         }
+                    } else if newPhase == .background {
+                        if !store.dailyRecords.isEmpty || HealthKitManager.shared.hasRequestedAuthorization() {
+                            store.writeSnapshot(theme: theme, generatedAt: Date())
+                        }
                     }
                 }
         }
