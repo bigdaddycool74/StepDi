@@ -56,7 +56,7 @@ targets:
       properties:
         com.apple.developer.healthkit: true
         com.apple.security.application-groups:
-          - group.com.bigdaddycool74.StepDi
+          - group.07ebc045030d1934.1
 
   StepDiWidgets:
     type: app-extension
@@ -92,7 +92,7 @@ targets:
       properties:
         com.apple.developer.healthkit: true
         com.apple.security.application-groups:
-          - group.com.bigdaddycool74.StepDi
+          - group.07ebc045030d1934.1
     dependencies:
       - sdk: SwiftUI.framework
       - sdk: WidgetKit.framework

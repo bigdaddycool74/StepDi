@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import SwiftUI
 
 struct WidgetSnapshot: Codable, Equatable {
@@ -267,6 +268,7 @@ struct WidgetSnapshot: Codable, Equatable {
 enum WidgetSnapshotSource: String {
     case appGroupFile = "App Group File"
     case appGroupDefaults = "App Group Defaults"
+    case sharedKeychain = "Shared Keychain"
     case localFallback = "Local Fallback"
     case none = "None"
 }
@@ -275,6 +277,7 @@ struct WidgetSnapshotDiagnostics {
     let containerValid: Bool
     let fileExists: Bool
     let defaultsExists: Bool
+    let keychainExists: Bool
     let localFallbackExists: Bool
     let source: WidgetSnapshotSource
     let lastDecodeError: String?
@@ -285,7 +288,8 @@ struct WidgetSnapshotDiagnostics {
         let containerLabel = containerValid ? "OK" : "nil"
         let fileLabel = fileExists ? "yes" : "no"
         let defaultsLabel = defaultsExists ? "yes" : "no"
-        return "Container: \(containerLabel) · File: \(fileLabel) · Defaults: \(defaultsLabel)"
+        let kcLabel = keychainExists ? "yes" : "no"
+        return "Container: \(containerLabel) · File: \(fileLabel) · Defaults: \(defaultsLabel) · KC: \(kcLabel)"
     }
 
     var sourceLine: String {
@@ -318,8 +322,12 @@ struct WidgetSnapshotDiagnostics {
 }
 
 enum WidgetSnapshotStore {
-    private static let fileName = "widget_snapshot.json"
-    private static let defaultsKey = "widgetSnapshotJSON"
+    private static let fileName = "stepdi_widget_snapshot.json"
+    private static let defaultsKey = "stepdi_widget_snapshot_v1"
+    private static let legacyDefaultsKey = "widgetSnapshotJSON"
+    private static let keychainService = "com.bigdaddycool74.stepdi.shared.widget.v1"
+    private static let keychainAccount = "stepdiWidgetSnapshot"
+
     private static let stateLock = NSLock()
     private static var _lastDecodeError: String?
     private static var _lastSource: WidgetSnapshotSource = .none
@@ -361,10 +369,62 @@ enum WidgetSnapshotStore {
         return d
     }
 
-    private static func fileURL() -> URL? {
-        FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: AppConstants.appGroupID)?
-            .appendingPathComponent(fileName)
+    /// Candidate App Group identifiers: FlareStore pre-provisioned group first (matches TrendScale & FastDi),
+    /// followed by `group.com.bigdaddycool74.StepDi`, `ALTAppGroups`, `embedded.mobileprovision`, and derived bundle ID.
+    static var candidateGroupIdentifiers: [String] {
+        var ids: [String] = [AppConstants.appGroupID, AppConstants.legacyAppGroupID]
+
+        if let altGroups = Bundle.main.infoDictionary?["ALTAppGroups"] as? [String] {
+            for group in altGroups where !group.isEmpty && !ids.contains(group) {
+                ids.append(group)
+            }
+        }
+
+        for group in provisionedAppGroups() where !group.isEmpty && !ids.contains(group) {
+            ids.append(group)
+        }
+
+        if let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
+            let baseID: String
+            if let range = bundleID.range(of: ".widgets", options: [.backwards, .caseInsensitive]) {
+                baseID = String(bundleID[..<range.lowerBound])
+            } else if let range = bundleID.range(of: ".widget", options: [.backwards, .caseInsensitive]) {
+                baseID = String(bundleID[..<range.lowerBound])
+            } else {
+                baseID = bundleID
+            }
+            let derived = "group.\(baseID)"
+            if !ids.contains(derived) {
+                ids.append(derived)
+            }
+        }
+
+        return ids
+    }
+
+    private static func provisionedAppGroups() -> [String] {
+        guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+              let raw = try? Data(contentsOf: url),
+              let start = raw.range(of: Data("<plist".utf8)),
+              let end = raw.range(of: Data("</plist>".utf8), in: start.lowerBound..<raw.endIndex) else {
+            return []
+        }
+        let plistData = raw.subdata(in: start.lowerBound..<end.upperBound)
+        guard let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+              let entitlements = plist["Entitlements"] as? [String: Any],
+              let groups = entitlements["com.apple.security.application-groups"] as? [String] else {
+            return []
+        }
+        return groups
+    }
+
+    private static var resolvedContainers: [(id: String, url: URL)] {
+        candidateGroupIdentifiers.compactMap { id in
+            guard let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: id) else {
+                return nil
+            }
+            return (id, url)
+        }
     }
 
     private static func localFallbackURL() -> URL? {
@@ -383,13 +443,29 @@ enum WidgetSnapshotStore {
         }
     }
 
+    private static func readDefaultsData(from defaults: UserDefaults) -> Data? {
+        if let data = defaults.data(forKey: defaultsKey) {
+            return data
+        }
+        if let str = defaults.string(forKey: defaultsKey), let data = str.data(using: .utf8) {
+            return data
+        }
+        if let data = defaults.data(forKey: legacyDefaultsKey) {
+            return data
+        }
+        if let str = defaults.string(forKey: legacyDefaultsKey), let data = str.data(using: .utf8) {
+            return data
+        }
+        return nil
+    }
+
     private static func loadLocalFallbackForDiagnostics() -> WidgetSnapshot? {
         if let url = localFallbackURL(),
            let data = try? Data(contentsOf: url),
            let snapshot = decodeData(data, sourceLabel: "Local file") {
             return snapshot
         }
-        if let data = UserDefaults.standard.data(forKey: defaultsKey),
+        if let data = readDefaultsData(from: .standard),
            let snapshot = decodeData(data, sourceLabel: "Local defaults") {
             return snapshot
         }
@@ -397,13 +473,18 @@ enum WidgetSnapshotStore {
     }
 
     static func diagnostics() -> WidgetSnapshotDiagnostics {
-        let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppConstants.appGroupID)
-        let url = container?.appendingPathComponent(fileName)
-        let fileExists = url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-        let defaultsExists = UserDefaults(suiteName: AppConstants.appGroupID)?.data(forKey: defaultsKey) != nil
+        let containers = resolvedContainers
+        let fileExists = containers.contains { _, dir in
+            FileManager.default.fileExists(atPath: dir.appendingPathComponent(fileName).path)
+        }
+        let defaultsExists = candidateGroupIdentifiers.contains { groupID in
+            guard let defaults = UserDefaults(suiteName: groupID) else { return false }
+            return readDefaultsData(from: defaults) != nil
+        }
+        let keychainExists = readFromSharedKeychain() != nil
 
         let localFileExists = localFallbackURL().map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-        let localDefaultsExists = UserDefaults.standard.data(forKey: defaultsKey) != nil
+        let localDefaultsExists = readDefaultsData(from: .standard) != nil
         let localFallbackExists = localFileExists || localDefaultsExists
 
         let loaded = load()
@@ -421,9 +502,10 @@ enum WidgetSnapshotStore {
         }
 
         return WidgetSnapshotDiagnostics(
-            containerValid: container != nil,
+            containerValid: !containers.isEmpty,
             fileExists: fileExists,
             defaultsExists: defaultsExists,
+            keychainExists: keychainExists,
             localFallbackExists: localFallbackExists,
             source: resolvedSource,
             lastDecodeError: lastDecodeError,
@@ -438,26 +520,41 @@ enum WidgetSnapshotStore {
             return
         }
 
-        var wroteShared = false
-        if let url = fileURL() {
+        // Channel 1: App Group Shared Container JSON File
+        var wroteContainer = false
+        for (groupID, dir) in resolvedContainers {
+            let url = dir.appendingPathComponent(fileName)
             do {
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 try data.write(to: url, options: [.atomic])
-                wroteShared = true
+                wroteContainer = true
                 recordSuccess(source: .appGroupFile)
             } catch {
-                recordError("App Group file write: \(error.localizedDescription)")
+                recordError("App Group file write (\(groupID)): \(error.localizedDescription)")
             }
         }
 
-        if let defaults = UserDefaults(suiteName: AppConstants.appGroupID) {
-            defaults.set(data, forKey: defaultsKey)
-            if !wroteShared {
-                recordSuccess(source: .appGroupDefaults)
+        // Channel 2: App Group UserDefaults across candidate groups
+        var wroteDefaults = false
+        for groupID in candidateGroupIdentifiers {
+            if let defaults = UserDefaults(suiteName: groupID) {
+                defaults.set(data, forKey: defaultsKey)
+                defaults.set(data, forKey: legacyDefaultsKey)
+                defaults.synchronize()
+                wroteDefaults = true
             }
         }
+        if !wroteContainer && wroteDefaults {
+            recordSuccess(source: .appGroupDefaults)
+        }
 
-        // Write a local app-container copy strictly for Settings diagnostics.
+        // Channel 3: Shared Keychain fallback
+        let wroteKeychain = writeToSharedKeychain(data)
+        if !wroteContainer && !wroteDefaults && wroteKeychain {
+            recordSuccess(source: .sharedKeychain)
+        }
+
+        // Local app-container copy strictly for Settings diagnostics.
         if let localURL = localFallbackURL() {
             try? FileManager.default.createDirectory(at: localURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: localURL, options: [.atomic])
@@ -465,21 +562,38 @@ enum WidgetSnapshotStore {
         UserDefaults.standard.set(data, forKey: defaultsKey)
     }
 
-    /// Reads the shared App Group snapshot (file first, then UserDefaults suite).
-    /// Returns `nil` when none exists yet or both sources fail to decode (never returns mock data).
+    /// Reads the shared snapshot across all 3 channels (App Group file -> App Group UserDefaults -> Shared Keychain),
+    /// returning the freshest valid snapshot or `nil` when none exists yet (never returns mock data).
     static func load() -> WidgetSnapshot? {
-        if let url = fileURL(),
-           let data = try? Data(contentsOf: url),
-           let snapshot = decodeData(data, sourceLabel: "App Group file") {
-            recordSuccess(source: .appGroupFile)
-            return snapshot
+        var candidates: [(snapshot: WidgetSnapshot, source: WidgetSnapshotSource)] = []
+
+        // Channel 1: App Group Shared Container JSON File
+        for (_, dir) in resolvedContainers {
+            let url = dir.appendingPathComponent(fileName)
+            if let data = try? Data(contentsOf: url),
+               let snapshot = decodeData(data, sourceLabel: "App Group file") {
+                candidates.append((snapshot, .appGroupFile))
+            }
         }
 
-        if let defaults = UserDefaults(suiteName: AppConstants.appGroupID),
-           let data = defaults.data(forKey: defaultsKey),
-           let snapshot = decodeData(data, sourceLabel: "App Group defaults") {
-            recordSuccess(source: .appGroupDefaults)
-            return snapshot
+        // Channel 2: App Group UserDefaults
+        for groupID in candidateGroupIdentifiers {
+            if let defaults = UserDefaults(suiteName: groupID),
+               let data = readDefaultsData(from: defaults),
+               let snapshot = decodeData(data, sourceLabel: "App Group defaults") {
+                candidates.append((snapshot, .appGroupDefaults))
+            }
+        }
+
+        // Channel 3: Shared Keychain fallback
+        if let keychainData = readFromSharedKeychain(),
+           let snapshot = decodeData(keychainData, sourceLabel: "Shared Keychain") {
+            candidates.append((snapshot, .sharedKeychain))
+        }
+
+        if let best = candidates.max(by: { $0.snapshot.generatedAt < $1.snapshot.generatedAt }) {
+            recordSuccess(source: best.source)
+            return best.snapshot
         }
 
         return nil
@@ -501,5 +615,47 @@ enum WidgetSnapshotStore {
         existing.darkSurfaceRaw = darkSurface.rawValue
         existing.distanceUnitRaw = distanceUnit.rawValue
         save(existing)
+    }
+
+    // MARK: - Shared Keychain Helpers
+
+    @discardableResult
+    private static func writeToSharedKeychain(_ data: Data) -> Bool {
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount
+        ]
+        let attributesToUpdate: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        ]
+        let status = SecItemUpdate(baseQuery as CFDictionary, attributesToUpdate as CFDictionary)
+        if status == errSecSuccess {
+            return true
+        }
+        if status == errSecItemNotFound {
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
+
+    private static func readFromSharedKeychain() -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else {
+            return nil
+        }
+        return data
     }
 }

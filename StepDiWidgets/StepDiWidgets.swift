@@ -90,27 +90,29 @@ struct StepDiTimelineProvider: TimelineProvider {
     }
 
     private func defaultsDiagnostic() -> String {
-        guard let defaults = UserDefaults(suiteName: AppConstants.appGroupID) else {
-            return "ud:nil"
-        }
-        let key = "widgetSnapshotJSON"
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
+        let keys = ["stepdi_widget_snapshot_v1", "widgetSnapshotJSON"]
+        var sawUnreadable = false
 
-        if let str = defaults.string(forKey: key) {
-            guard let data = str.data(using: .utf8),
-                  (try? decoder.decode(WidgetSnapshot.self, from: data)) != nil else {
-                return "ud:unreadable"
+        for groupID in WidgetSnapshotStore.candidateGroupIdentifiers {
+            guard let defaults = UserDefaults(suiteName: groupID) else { continue }
+            for key in keys {
+                if let str = defaults.string(forKey: key) {
+                    if let data = str.data(using: .utf8),
+                       (try? decoder.decode(WidgetSnapshot.self, from: data)) != nil {
+                        return "ud:decoded"
+                    }
+                    sawUnreadable = true
+                } else if let data = defaults.data(forKey: key) {
+                    if (try? decoder.decode(WidgetSnapshot.self, from: data)) != nil {
+                        return "ud:decoded"
+                    }
+                    sawUnreadable = true
+                }
             }
-            return "ud:decoded"
         }
-        if let data = defaults.data(forKey: key) {
-            guard (try? decoder.decode(WidgetSnapshot.self, from: data)) != nil else {
-                return "ud:unreadable"
-            }
-            return "ud:decoded"
-        }
-        return "ud:nil"
+        return sawUnreadable ? "ud:unreadable" : "ud:nil"
     }
 
     private func needsHealthKitFallback(_ snapshot: WidgetSnapshot) -> Bool {
@@ -167,6 +169,8 @@ struct StepDiTimelineProvider: TimelineProvider {
     private func shortHealthKitStatus(for error: Error) -> String {
         if let hkError = error as? HKError {
             switch hkError.code {
+            case .errorNoData:
+                return "empty"
             case .errorDatabaseInaccessible:
                 return "locked"
             case .errorAuthorizationDenied:

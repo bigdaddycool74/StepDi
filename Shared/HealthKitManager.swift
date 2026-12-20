@@ -70,10 +70,12 @@ final class HealthKitManager: @unchecked Sendable {
         let startOfDay = calendar.startOfDay(for: now)
 
         async let stepsTask = executeTodaySum(type: stepType, unit: .count(), start: startOfDay, end: now)
-        async let distanceTask = executeTodaySum(type: distanceType, unit: .meter(), start: startOfDay, end: now)
-        async let floorsTask = executeTodaySum(type: flightsType, unit: .count(), start: startOfDay, end: now)
+        async let distanceTask: Double = (try? await executeTodaySum(type: distanceType, unit: .meter(), start: startOfDay, end: now)) ?? 0
+        async let floorsTask: Double = (try? await executeTodaySum(type: flightsType, unit: .count(), start: startOfDay, end: now)) ?? 0
 
-        let (steps, distance, floors) = try await (stepsTask, distanceTask, floorsTask)
+        let steps = try await stepsTask
+        let distance = await distanceTask
+        let floors = await floorsTask
         return TodaySummary(
             steps: max(0, Int(steps.rounded())),
             distanceMeters: max(0, distance),
@@ -95,6 +97,10 @@ final class HealthKitManager: @unchecked Sendable {
                 options: .cumulativeSum
             ) { _, statistics, error in
                 if let error {
+                    if let hkError = error as? HKError, hkError.code == .errorNoData {
+                        continuation.resume(returning: 0)
+                        return
+                    }
                     continuation.resume(throwing: error)
                     return
                 }
@@ -249,6 +255,10 @@ final class HealthKitManager: @unchecked Sendable {
 
             query.initialResultsHandler = { _, results, error in
                 if let error {
+                    if let hkError = error as? HKError, hkError.code == .errorNoData {
+                        continuation.resume(returning: [:])
+                        return
+                    }
                     continuation.resume(throwing: error)
                     return
                 }

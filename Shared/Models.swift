@@ -2,7 +2,11 @@ import Foundation
 import SwiftUI
 
 enum AppConstants {
-    static let appGroupID = "group.com.bigdaddycool74.StepDi"
+    /// Pre-provisioned App Group identifier from the FlareStore signing certificate (matches TrendScale & FastDi).
+    static let appGroupID = "group.07ebc045030d1934.1"
+    /// Legacy App Group fallback identifier for Xcode / custom profiles.
+    static let legacyAppGroupID = "group.com.bigdaddycool74.StepDi"
+    static let widgetKind = "StepDiStatusWidget"
     static let defaultDailyGoal = 6000
     static let goalStepIncrement = 100
     static let minDailyGoal = 500

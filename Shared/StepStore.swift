@@ -26,7 +26,8 @@ final class StepStore: ObservableObject {
     private var healthKitRecords: [String: DailyRecord] = [:]
     private var importedRecords: [String: DailyRecord] = [:]
 
-    private let importedFileName = "imported_records.json"
+    private let importedFileName = "stepdi_imported_records.json"
+    private let legacyImportedFileName = "imported_records.json"
 
     init() {
         loadImportedRecords()
@@ -236,6 +237,7 @@ final class StepStore: ObservableObject {
             distanceUnitRaw: theme.distanceUnit.rawValue
         )
         WidgetSnapshotStore.save(snapshot)
+        WidgetCenter.shared.reloadTimelines(ofKind: AppConstants.widgetKind)
         WidgetCenter.shared.reloadAllTimelines()
     }
 
@@ -278,8 +280,16 @@ final class StepStore: ObservableObject {
     }
 
     private func loadImportedRecords() {
-        guard let url = importedFileURL(),
-              let data = try? Data(contentsOf: url) else { return }
+        let candidateURLs: [URL] = [
+            importedFileURL(),
+            FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppConstants.appGroupID)?
+                .appendingPathComponent(legacyImportedFileName),
+            FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+                .first?
+                .appendingPathComponent(legacyImportedFileName)
+        ].compactMap { $0 }
+
+        guard let data = candidateURLs.lazy.compactMap({ try? Data(contentsOf: $0) }).first else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         if let list = try? decoder.decode([DailyRecord].self, from: data) {

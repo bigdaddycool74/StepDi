@@ -110,6 +110,7 @@ final class ThemeManager: ObservableObject {
             darkSurface: darkSurface,
             distanceUnit: distanceUnit
         )
+        WidgetCenter.shared.reloadTimelines(ofKind: AppConstants.widgetKind)
         WidgetCenter.shared.reloadAllTimelines()
     }
 }
