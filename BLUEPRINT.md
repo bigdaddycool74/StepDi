@@ -105,6 +105,7 @@ Defined in `.github/workflows/build-ipa.yml`:
 
 | Date | Actor | Summary | Files Touched |
 | --- | --- | --- | --- |
+| 2026-12-23 | AG1 | Prioritize live today-window HealthKit query in widget timeline over stale local caches, preserve `rolling7DayAverage`, mark cached fallbacks `isStale` with `fetchedAt`, use 15 min retry / 45 min clean cadence, and surface widget source & `fetchedAt` in Settings diagnostics. | `Shared/WidgetSnapshot.swift`, `StepDiWidgets/StepDiWidgets.swift`, `StepDi/SettingsView.swift`, `StepDi/StepDiApp.swift`, `BLUEPRINT.md` |
 | 2026-12-20 | bigdaddycool74 | `bd92a57` — Align App Group with FlareStore (`group.07ebc045030d1934.1`), add 3-channel widget sync bridge, and handle `HKError.errorNoData`. | `Shared/HealthKitManager.swift`, `Shared/Models.swift`, `Shared/StepStore.swift`, `Shared/ThemeManager.swift`, `Shared/WidgetSnapshot.swift`, `StepDi/StepDi.entitlements`, `StepDiWidgets/StepDiWidgets.entitlements`, `StepDiWidgets/StepDiWidgets.swift`, `project.yml` |
 | 2026-12-20 | bigdaddycool74 | `1ba7650` — Show UserDefaults and HealthKit diagnostic info on widget empty state. | `StepDiWidgets/StepDiWidgets.swift` |
 | 2026-12-20 | bigdaddycool74 | `1b9dac7` — Harden `WidgetSnapshot` decoding, diagnostics, and HealthKit fallback; write snapshot on background transition. | `Shared/WidgetSnapshot.swift`, `StepDi/SettingsView.swift`, `StepDi/StepDiApp.swift`, `StepDiWidgets/StepDiWidgets.swift` |

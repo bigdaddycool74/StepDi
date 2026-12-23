@@ -1,4 +1,5 @@
 import SwiftUI
+import WidgetKit
 
 @main
 struct StepDiApp: App {
@@ -17,6 +18,7 @@ struct StepDiApp: App {
                     HealthKitManager.shared.registerBackgroundObservers {
                         Task { @MainActor in
                             await store.refresh(theme: theme, requestAuthIfNeeded: false)
+                            WidgetCenter.shared.reloadAllTimelines()
                         }
                     }
                     if HealthKitManager.shared.hasRequestedAuthorization() {
@@ -27,6 +29,7 @@ struct StepDiApp: App {
                     if newPhase == .active, HealthKitManager.shared.hasRequestedAuthorization() {
                         Task {
                             await store.refresh(theme: theme, requestAuthIfNeeded: false)
+                            WidgetCenter.shared.reloadAllTimelines()
                         }
                     } else if newPhase == .background {
                         if !store.dailyRecords.isEmpty || HealthKitManager.shared.hasRequestedAuthorization() {

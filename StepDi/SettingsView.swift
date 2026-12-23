@@ -163,6 +163,12 @@ struct SettingsView: View {
                         Text(diag.sourceLine)
                             .font(.caption2.monospaced())
                             .foregroundStyle(palette.secondaryText)
+                        Text(diag.widgetSourceLine)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(diag.widgetFetch?.isStale == true ? .orange : palette.secondaryText)
+                        Text(diag.widgetFetchedAtLine)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(palette.secondaryText)
                         if let lastError = diag.lastDecodeError, !lastError.isEmpty {
                             Text("Last Error: \(lastError)")
                                 .font(.caption2.monospaced())

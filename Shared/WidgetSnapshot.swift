@@ -4,6 +4,7 @@ import SwiftUI
 
 struct WidgetSnapshot: Codable, Equatable {
     var generatedAt: Date
+    var fetchedAt: Date?
     var dayKey: String
     var steps: Int
     var dailyGoal: Int
@@ -16,6 +17,7 @@ struct WidgetSnapshot: Codable, Equatable {
     var appearanceModeRaw: String
     var darkSurfaceRaw: String
     var distanceUnitRaw: String
+    private var markedStale: Bool?
 
     init(
         generatedAt: Date,
@@ -30,9 +32,12 @@ struct WidgetSnapshot: Codable, Equatable {
         accentPresetRaw: String,
         appearanceModeRaw: String,
         darkSurfaceRaw: String,
-        distanceUnitRaw: String
+        distanceUnitRaw: String,
+        isStale: Bool = false,
+        fetchedAt: Date? = nil
     ) {
         self.generatedAt = generatedAt
+        self.fetchedAt = fetchedAt ?? generatedAt
         self.dayKey = dayKey
         self.steps = max(0, steps)
         self.dailyGoal = dailyGoal > 0 ? dailyGoal : AppConstants.defaultDailyGoal
@@ -45,10 +50,12 @@ struct WidgetSnapshot: Codable, Equatable {
         self.appearanceModeRaw = appearanceModeRaw
         self.darkSurfaceRaw = darkSurfaceRaw
         self.distanceUnitRaw = distanceUnitRaw
+        self.markedStale = isStale
     }
 
     private enum CodingKeys: String, CodingKey {
         case generatedAt
+        case fetchedAt
         case dayKey
         case steps
         case dailyGoal
@@ -61,6 +68,7 @@ struct WidgetSnapshot: Codable, Equatable {
         case appearanceModeRaw
         case darkSurfaceRaw
         case distanceUnitRaw
+        case markedStale = "isStale"
     }
 
     private struct DynamicKey: CodingKey {
@@ -114,6 +122,7 @@ struct WidgetSnapshot: Codable, Equatable {
         let container = try decoder.container(keyedBy: DynamicKey.self)
 
         let decodedDate = Self.decodeDate(container, keys: ["generatedAt", "updatedAt"]) ?? Date()
+        let decodedFetchedAt = Self.decodeDate(container, keys: ["fetchedAt"]) ?? decodedDate
         let decodedDayKey = Self.decodeString(container, keys: ["dayKey", "dateKey"]) ?? DayKey.string(from: decodedDate)
         let decodedSteps = Self.decodeInt(container, keys: ["steps", "stepCount"]) ?? 0
         let decodedGoal = Self.decodeInt(container, keys: ["dailyGoal", "goal"]) ?? AppConstants.defaultDailyGoal
@@ -126,6 +135,7 @@ struct WidgetSnapshot: Codable, Equatable {
         let decodedAppearance = Self.decodeString(container, keys: ["appearanceModeRaw", "appearanceMode"]) ?? AppearanceMode.system.rawValue
         let decodedSurface = Self.decodeString(container, keys: ["darkSurfaceRaw", "darkSurface"]) ?? DarkSurfaceStyle.oled.rawValue
         let decodedUnit = Self.decodeString(container, keys: ["distanceUnitRaw", "distanceUnit"]) ?? DistanceUnit.km.rawValue
+        let decodedIsStale = Self.decodeBool(container, keys: ["isStale", "markedStale"]) ?? false
 
         self.init(
             generatedAt: decodedDate,
@@ -140,7 +150,9 @@ struct WidgetSnapshot: Codable, Equatable {
             accentPresetRaw: decodedAccent,
             appearanceModeRaw: decodedAppearance,
             darkSurfaceRaw: decodedSurface,
-            distanceUnitRaw: decodedUnit
+            distanceUnitRaw: decodedUnit,
+            isStale: decodedIsStale,
+            fetchedAt: decodedFetchedAt
         )
     }
 
@@ -183,6 +195,24 @@ struct WidgetSnapshot: Codable, Equatable {
             if let value = try? container.decode(String.self, forKey: key),
                let parsed = Double(value.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 return parsed
+            }
+        }
+        return nil
+    }
+
+    private static func decodeBool(_ container: KeyedDecodingContainer<DynamicKey>, keys: [String]) -> Bool? {
+        for name in keys {
+            guard let key = DynamicKey(stringValue: name), container.contains(key) else { continue }
+            if let value = try? container.decode(Bool.self, forKey: key) {
+                return value
+            }
+            if let value = try? container.decode(Int.self, forKey: key) {
+                return value != 0
+            }
+            if let value = try? container.decode(String.self, forKey: key) {
+                let lowered = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lowered == "true" || lowered == "1" { return true }
+                if lowered == "false" || lowered == "0" { return false }
             }
         }
         return nil
@@ -256,13 +286,36 @@ struct WidgetSnapshot: Codable, Equatable {
         return Double(steps) / Double(dailyGoal)
     }
 
+    var effectiveFetchedAt: Date {
+        fetchedAt ?? generatedAt
+    }
+
     var isFromToday: Bool {
         dayKey == DayKey.string(from: Date())
     }
 
     var isStale: Bool {
-        !isFromToday || Date().timeIntervalSince(generatedAt) > 1800
+        (markedStale ?? false) || !isFromToday || Date().timeIntervalSince(effectiveFetchedAt) > 1800
     }
+
+    func markedAsStale(fetchedAt overrideDate: Date? = nil) -> WidgetSnapshot {
+        var copy = self
+        copy.markedStale = true
+        copy.fetchedAt = overrideDate ?? self.effectiveFetchedAt
+        return copy
+    }
+}
+
+enum WidgetFetchSource: String, Codable {
+    case appGroup = "appGroup"
+    case hkLive = "hk-live"
+    case localCacheStale = "local-cache/stale"
+}
+
+struct WidgetFetchRecord: Codable, Equatable {
+    let source: WidgetFetchSource
+    let fetchedAt: Date
+    let isStale: Bool
 }
 
 enum WidgetSnapshotSource: String {
@@ -283,6 +336,7 @@ struct WidgetSnapshotDiagnostics {
     let lastDecodeError: String?
     let updatedAt: Date?
     let steps: Int?
+    let widgetFetch: WidgetFetchRecord?
 
     var summaryLine: String {
         let containerLabel = containerValid ? "OK" : "nil"
@@ -296,6 +350,22 @@ struct WidgetSnapshotDiagnostics {
         "Source: \(source.rawValue)"
     }
 
+    var widgetSourceLine: String {
+        if let widgetFetch {
+            let staleTag = widgetFetch.isStale ? " (stale)" : ""
+            return "Widget Source: \(widgetFetch.source.rawValue)\(staleTag)"
+        }
+        return "Widget Source: None"
+    }
+
+    var widgetFetchedAtLine: String {
+        guard let fetchedAt = widgetFetch?.fetchedAt else {
+            return "Widget Fetched: Never"
+        }
+        let timeStr = fetchedAt.formatted(date: .omitted, time: .shortened)
+        return "Widget Fetched: \(timeStr) (\(Self.relativeAge(from: fetchedAt)))"
+    }
+
     var lastErrorLine: String {
         "Last Error: \(lastDecodeError ?? "none")"
     }
@@ -307,7 +377,11 @@ struct WidgetSnapshotDiagnostics {
 
     var snapshotAgeLabel: String {
         guard let updatedAt else { return "None" }
-        let seconds = max(0, Int(Date().timeIntervalSince(updatedAt)))
+        return Self.relativeAge(from: updatedAt)
+    }
+
+    private static func relativeAge(from date: Date) -> String {
+        let seconds = max(0, Int(Date().timeIntervalSince(date)))
         if seconds < 60 { return "Just now" }
         let minutes = seconds / 60
         if minutes < 60 { return "\(minutes)m ago" }
@@ -325,8 +399,10 @@ enum WidgetSnapshotStore {
     private static let fileName = "stepdi_widget_snapshot.json"
     private static let defaultsKey = "stepdi_widget_snapshot_v1"
     private static let legacyDefaultsKey = "widgetSnapshotJSON"
+    private static let widgetFetchDefaultsKey = "stepdi_widget_last_fetch_v1"
     private static let keychainService = "com.bigdaddycool74.stepdi.shared.widget.v1"
     private static let keychainAccount = "stepdiWidgetSnapshot"
+    private static let widgetFetchKeychainAccount = "stepdiWidgetLastFetch"
 
     private static let stateLock = NSLock()
     private static var _lastDecodeError: String?
@@ -510,8 +586,47 @@ enum WidgetSnapshotStore {
             source: resolvedSource,
             lastDecodeError: lastDecodeError,
             updatedAt: resolvedSnapshot?.generatedAt,
-            steps: resolvedSnapshot?.steps
+            steps: resolvedSnapshot?.steps,
+            widgetFetch: loadWidgetFetchRecord()
         )
+    }
+
+    static func recordWidgetFetch(source: WidgetFetchSource, fetchedAt: Date = Date(), isStale: Bool) {
+        let record = WidgetFetchRecord(source: source, fetchedAt: fetchedAt, isStale: isStale)
+        guard let data = try? encoder.encode(record) else { return }
+
+        for groupID in candidateGroupIdentifiers {
+            if let defaults = UserDefaults(suiteName: groupID) {
+                defaults.set(data, forKey: widgetFetchDefaultsKey)
+                defaults.synchronize()
+            }
+        }
+        writeToSharedKeychain(data, account: widgetFetchKeychainAccount)
+        UserDefaults.standard.set(data, forKey: widgetFetchDefaultsKey)
+    }
+
+    static func loadWidgetFetchRecord() -> WidgetFetchRecord? {
+        var candidates: [WidgetFetchRecord] = []
+
+        for groupID in candidateGroupIdentifiers {
+            if let defaults = UserDefaults(suiteName: groupID),
+               let data = defaults.data(forKey: widgetFetchDefaultsKey),
+               let record = try? decoder.decode(WidgetFetchRecord.self, from: data) {
+                candidates.append(record)
+            }
+        }
+
+        if let data = readFromSharedKeychain(account: widgetFetchKeychainAccount),
+           let record = try? decoder.decode(WidgetFetchRecord.self, from: data) {
+            candidates.append(record)
+        }
+
+        if let data = UserDefaults.standard.data(forKey: widgetFetchDefaultsKey),
+           let record = try? decoder.decode(WidgetFetchRecord.self, from: data) {
+            candidates.append(record)
+        }
+
+        return candidates.max(by: { $0.fetchedAt < $1.fetchedAt })
     }
 
     static func save(_ snapshot: WidgetSnapshot) {
@@ -620,11 +735,11 @@ enum WidgetSnapshotStore {
     // MARK: - Shared Keychain Helpers
 
     @discardableResult
-    private static func writeToSharedKeychain(_ data: Data) -> Bool {
+    private static func writeToSharedKeychain(_ data: Data, account: String = keychainAccount) -> Bool {
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
+            kSecAttrAccount as String: account
         ]
         let attributesToUpdate: [String: Any] = [
             kSecValueData as String: data,
@@ -643,11 +758,11 @@ enum WidgetSnapshotStore {
         return false
     }
 
-    private static func readFromSharedKeychain() -> Data? {
+    private static func readFromSharedKeychain(account: String = keychainAccount) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
+            kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]

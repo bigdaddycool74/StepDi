@@ -7,11 +7,24 @@ struct StepDiWidgetEntry: TimelineEntry {
     let date: Date
     let snapshot: WidgetSnapshot?
     let diagnostic: String?
+    let isStale: Bool
+    let fetchedAt: Date?
+    let source: WidgetFetchSource?
 
-    init(date: Date, snapshot: WidgetSnapshot?, diagnostic: String? = nil) {
+    init(
+        date: Date,
+        snapshot: WidgetSnapshot?,
+        diagnostic: String? = nil,
+        isStale: Bool = false,
+        fetchedAt: Date? = nil,
+        source: WidgetFetchSource? = nil
+    ) {
         self.date = date
         self.snapshot = snapshot
         self.diagnostic = diagnostic
+        self.isStale = isStale
+        self.fetchedAt = fetchedAt ?? snapshot?.effectiveFetchedAt
+        self.source = source
     }
 }
 
@@ -28,65 +41,141 @@ private enum WidgetFallbackCache {
     static func save(_ snapshot: WidgetSnapshot) {
         lock.lock()
         defer { lock.unlock() }
+        // Only cache valid non-empty readings so failed/empty background reads cannot poison fallback cache.
+        guard snapshot.steps > 0 || snapshot.distanceMeters > 0 || snapshot.floors > 0 else {
+            return
+        }
+        if snapshot.steps == 0,
+           let existing = lastSnapshot,
+           existing.steps > 0,
+           existing.dayKey == snapshot.dayKey {
+            return
+        }
         lastSnapshot = snapshot
     }
 }
 
 struct StepDiTimelineProvider: TimelineProvider {
+    private static let cleanRefreshMinutes = 45
+    private static let retryRefreshMinutes = 15
+
     func placeholder(in context: Context) -> StepDiWidgetEntry {
-        StepDiWidgetEntry(date: Date(), snapshot: WidgetSnapshotStore.load() ?? WidgetFallbackCache.load())
+        let cached = WidgetSnapshotStore.load() ?? WidgetFallbackCache.load()
+        return StepDiWidgetEntry(
+            date: Date(),
+            snapshot: cached?.markedAsStale(),
+            isStale: true,
+            fetchedAt: cached?.effectiveFetchedAt,
+            source: cached != nil ? .localCacheStale : nil
+        )
     }
 
     func getSnapshot(in context: Context, completion: @escaping (StepDiWidgetEntry) -> Void) {
-        let cached = WidgetSnapshotStore.load()
-        if let cached, !needsHealthKitFallback(cached) {
-            WidgetFallbackCache.save(cached)
-            completion(StepDiWidgetEntry(date: Date(), snapshot: cached, diagnostic: nil))
-            return
-        }
-
+        let now = Date()
         if context.isPreview {
+            let cached = WidgetSnapshotStore.load()
             let fallback = cached ?? WidgetFallbackCache.load()
+            let isFallbackFromAppGroup = cached != nil
             let diag = fallback == nil ? "\(defaultsDiagnostic()) · hk:preview" : nil
-            completion(StepDiWidgetEntry(date: Date(), snapshot: fallback, diagnostic: diag))
+            let entry = StepDiWidgetEntry(
+                date: now,
+                snapshot: fallback?.markedAsStale(),
+                diagnostic: diag,
+                isStale: true,
+                fetchedAt: fallback?.effectiveFetchedAt,
+                source: fallback == nil ? nil : (isFallbackFromAppGroup ? .appGroup : .localCacheStale)
+            )
+            completion(entry)
             return
         }
 
-        let base = cached ?? WidgetFallbackCache.load()
-        let udStatus = defaultsDiagnostic()
         Task {
-            let (resolved, hkStatus) = await loadFromHealthKitFallback(base: base)
-            if let resolved {
-                WidgetFallbackCache.save(resolved)
-            }
-            let diag = resolved == nil ? "\(udStatus) · hk:\(hkStatus)" : nil
-            completion(StepDiWidgetEntry(date: Date(), snapshot: resolved, diagnostic: diag))
+            let result = await resolveEntry(now: now)
+            completion(result.entry)
         }
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<StepDiWidgetEntry>) -> Void) {
         let now = Date()
-        let nextRefresh = Calendar.current.date(byAdding: .minute, value: 30, to: now) ?? now.addingTimeInterval(1800)
-        let cached = WidgetSnapshotStore.load()
-
-        if let cached, !needsHealthKitFallback(cached) {
-            WidgetFallbackCache.save(cached)
-            let entry = StepDiWidgetEntry(date: now, snapshot: cached, diagnostic: nil)
-            completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
-            return
-        }
-
-        let base = cached ?? WidgetFallbackCache.load()
-        let udStatus = defaultsDiagnostic()
         Task {
-            let (resolved, hkStatus) = await loadFromHealthKitFallback(base: base)
-            if let resolved {
-                WidgetFallbackCache.save(resolved)
-            }
-            let diag = resolved == nil ? "\(udStatus) · hk:\(hkStatus)" : nil
-            let entry = StepDiWidgetEntry(date: now, snapshot: resolved, diagnostic: diag)
-            completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
+            let result = await resolveEntry(now: now)
+            let refreshMinutes = (result.entry.isStale || result.didEncounterHKError || result.entry.snapshot == nil)
+                ? Self.retryRefreshMinutes
+                : Self.cleanRefreshMinutes
+            let nextRefresh = Calendar.current.date(byAdding: .minute, value: refreshMinutes, to: now)
+                ?? now.addingTimeInterval(TimeInterval(refreshMinutes * 60))
+            completion(Timeline(entries: [result.entry], policy: .after(nextRefresh)))
         }
+    }
+
+    private struct ResolvedTimelineResult {
+        let entry: StepDiWidgetEntry
+        let didEncounterHKError: Bool
+    }
+
+    private func resolveEntry(now: Date) async -> ResolvedTimelineResult {
+        let appGroupSnapshot = WidgetSnapshotStore.load()
+        let base = appGroupSnapshot ?? WidgetFallbackCache.load()
+        let udStatus = defaultsDiagnostic()
+
+        // 1. Prioritize a live today-window HealthKit query over cached snapshots.
+        let (liveSnapshot, hkStatus, didEncounterError) = await loadLiveFromHealthKit(base: base, now: now)
+        if let liveSnapshot {
+            WidgetFallbackCache.save(liveSnapshot)
+            WidgetSnapshotStore.recordWidgetFetch(source: .hkLive, fetchedAt: now, isStale: false)
+            let entry = StepDiWidgetEntry(
+                date: now,
+                snapshot: liveSnapshot,
+                diagnostic: nil,
+                isStale: false,
+                fetchedAt: now,
+                source: .hkLive
+            )
+            return ResolvedTimelineResult(entry: entry, didEncounterHKError: false)
+        }
+
+        // 2. Fall back to a cached snapshot only on error/empty read, always marking it stale with fetchedAt.
+        if let appGroupSnapshot {
+            let fetchedAt = appGroupSnapshot.effectiveFetchedAt
+            let staleSnapshot = appGroupSnapshot.markedAsStale(fetchedAt: fetchedAt)
+            WidgetFallbackCache.save(staleSnapshot)
+            WidgetSnapshotStore.recordWidgetFetch(source: .appGroup, fetchedAt: fetchedAt, isStale: true)
+            let entry = StepDiWidgetEntry(
+                date: now,
+                snapshot: staleSnapshot,
+                diagnostic: "\(udStatus) · hk:\(hkStatus)",
+                isStale: true,
+                fetchedAt: fetchedAt,
+                source: .appGroup
+            )
+            return ResolvedTimelineResult(entry: entry, didEncounterHKError: didEncounterError)
+        }
+
+        if let localCached = WidgetFallbackCache.load() {
+            let fetchedAt = localCached.effectiveFetchedAt
+            let staleSnapshot = localCached.markedAsStale(fetchedAt: fetchedAt)
+            WidgetSnapshotStore.recordWidgetFetch(source: .localCacheStale, fetchedAt: fetchedAt, isStale: true)
+            let entry = StepDiWidgetEntry(
+                date: now,
+                snapshot: staleSnapshot,
+                diagnostic: "\(udStatus) · hk:\(hkStatus)",
+                isStale: true,
+                fetchedAt: fetchedAt,
+                source: .localCacheStale
+            )
+            return ResolvedTimelineResult(entry: entry, didEncounterHKError: didEncounterError)
+        }
+
+        WidgetSnapshotStore.recordWidgetFetch(source: .localCacheStale, fetchedAt: now, isStale: true)
+        let entry = StepDiWidgetEntry(
+            date: now,
+            snapshot: nil,
+            diagnostic: "\(udStatus) · hk:\(hkStatus)",
+            isStale: true,
+            fetchedAt: now,
+            source: nil
+        )
+        return ResolvedTimelineResult(entry: entry, didEncounterHKError: didEncounterError)
     }
 
     private func defaultsDiagnostic() -> String {
@@ -115,36 +204,52 @@ struct StepDiTimelineProvider: TimelineProvider {
         return sawUnreadable ? "ud:unreadable" : "ud:nil"
     }
 
-    private func needsHealthKitFallback(_ snapshot: WidgetSnapshot) -> Bool {
-        snapshot.isStale || (snapshot.steps > 0 && snapshot.rolling7DayAverage <= 0)
-    }
-
-    private func loadFromHealthKitFallback(base: WidgetSnapshot?) async -> (WidgetSnapshot?, String) {
+    private func loadLiveFromHealthKit(base: WidgetSnapshot?, now: Date) async -> (WidgetSnapshot?, String, Bool) {
         guard HealthKitManager.shared.isAvailable else {
-            return (base ?? WidgetFallbackCache.load(), "err:unavail")
+            return (nil, "err:unavail", true)
         }
 
         do {
-            async let summaryTask = HealthKitManager.shared.fetchTodaySummary()
-            async let hourlyTask = HealthKitManager.shared.fetchHourlySteps(for: Date())
-            async let history7Task = HealthKitManager.shared.fetchDailyHistory(days: 7)
-            let (summary, hourly, history7) = try await (summaryTask, hourlyTask, history7Task)
+            // Query today-window directly (startOfDay(for: now) to now).
+            let summary = try await HealthKitManager.shared.fetchTodaySummary()
+            async let hourlyTask: [HourlyStepBucket]? = (try? await HealthKitManager.shared.fetchHourlySteps(for: now))
+            async let history7Task: [DailyRecord]? = (try? await HealthKitManager.shared.fetchDailyHistory(days: 7, endingOn: now))
+            let hourlyResult = await hourlyTask
+            let history7Result = await history7Task
 
-            // Avoid replacing an empty state with zero-data if HealthKit returned nothing and we never had a snapshot.
-            let hasHealthData = summary.steps > 0 || summary.distanceMeters > 0 || summary.floors > 0 || history7.contains(where: { $0.steps > 0 })
-            if !hasHealthData {
-                return (base ?? WidgetFallbackCache.load(), "empty")
+            let history7 = history7Result ?? []
+            let hasSummaryData = summary.steps > 0 || summary.distanceMeters > 0 || summary.floors > 0
+            let hasHistoryData = history7.contains(where: { $0.steps > 0 })
+
+            // In background locked states HealthKit can return errorNoData (mapped to 0).
+            // Avoid overwriting a known positive snapshot from today with an empty zero read.
+            if !hasSummaryData {
+                if let base, base.isFromToday, base.steps > 0 {
+                    return (nil, "empty", true)
+                }
+                if !hasHistoryData {
+                    return (nil, "empty", true)
+                }
             }
 
             let rolling7Avg: Double = {
-                if !history7.isEmpty {
+                if hasHistoryData && !history7.isEmpty {
                     let total = history7.reduce(0) { $0 + $1.steps }
                     return Double(total) / Double(history7.count)
                 }
                 return base?.rolling7DayAverage ?? 0
             }()
 
-            let now = Date()
+            let resolvedHourly: [HourlyStepBucket] = {
+                if let hourlyResult, hourlyResult.contains(where: { $0.steps > 0 }) {
+                    return hourlyResult
+                }
+                if let base, base.isFromToday, base.hourly.contains(where: { $0.steps > 0 }) {
+                    return base.hourly
+                }
+                return hourlyResult ?? base?.hourly ?? (0..<24).map { HourlyStepBucket(hour: $0, steps: 0) }
+            }()
+
             let snapshot = WidgetSnapshot(
                 generatedAt: now,
                 dayKey: DayKey.string(from: now),
@@ -154,15 +259,17 @@ struct StepDiTimelineProvider: TimelineProvider {
                 floors: summary.floors,
                 rolling7DayAverage: rolling7Avg,
                 currentStreak: base?.currentStreak ?? 0,
-                hourly: hourly,
+                hourly: resolvedHourly,
                 accentPresetRaw: base?.accentPresetRaw ?? AccentPreset.neonMint.rawValue,
                 appearanceModeRaw: base?.appearanceModeRaw ?? AppearanceMode.system.rawValue,
                 darkSurfaceRaw: base?.darkSurfaceRaw ?? DarkSurfaceStyle.oled.rawValue,
-                distanceUnitRaw: base?.distanceUnitRaw ?? DistanceUnit.km.rawValue
+                distanceUnitRaw: base?.distanceUnitRaw ?? DistanceUnit.km.rawValue,
+                isStale: false,
+                fetchedAt: now
             )
-            return (snapshot, "ok:\(summary.steps)")
+            return (snapshot, "ok:\(summary.steps)", false)
         } catch {
-            return (base ?? WidgetFallbackCache.load(), shortHealthKitStatus(for: error))
+            return (nil, shortHealthKitStatus(for: error), true)
         }
     }
 
@@ -332,6 +439,11 @@ struct StepDiWidgetEntryView: View {
                 Text("\(snapshot.floors) fl")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(secondary)
+                if entry.isStale {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.orange.opacity(0.85))
+                }
             }
             .multilineTextAlignment(.center)
             .lineLimit(2)
@@ -382,6 +494,11 @@ struct StepDiWidgetEntryView: View {
                     Text("StepDi")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(accent.color)
+                    if entry.isStale {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.orange.opacity(0.85))
+                    }
                     Spacer()
                     if snapshot.currentStreak > 0 {
                         Text("\(snapshot.currentStreak)d streak")
